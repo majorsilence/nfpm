@@ -1,0 +1,75 @@
+# Fork-only verification for goreleaser/nfpm#1242 (nested msi.install_dir) on a real,
+# disposable Windows runner. Not part of the pull request.
+name: ci-msi-nested
+
+on:
+  push:
+    branches:
+      - ci/msi-nested-install-dir-windows
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+      - uses: go-task/setup-task@a00fbb05ce67b35648be3c78cbc9fd85354c757e # v2.2.0
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      # 1. Regression: upstream's msi-windows-install job, unchanged.
+      - name: Build MSI packages
+        run: task acceptance:windows:package:msi
+      - name: Install native MSI validator
+        run: dotnet tool install wix --version 5.0.2 --tool-path ./dist/wix --allow-roll-forward
+      - name: Validate advertised shortcut icons with native ICE50
+        run: ./dist/wix/wix.exe msi validate ./dist/foo.msi -ice ICE50
+      - name: Install, upgrade, downgrade, verify and remove the MSI packages
+        run: task acceptance:windows:install:msi
+      - name: Verify redirected executable, configuration, service and registry target
+        run: pwsh -ExecutionPolicy Bypass -File testdata/acceptance/install-msi.ps1 -Msi ./dist/foo.msi -InstallDirectory (Join-Path $env:RUNNER_TEMP 'nfpm redirected')
+      - name: Verify per-user privileges and native Unicode metadata
+        run: task acceptance:windows:install:msi:per-user
+
+      # 2. The nested install_dir: per-machine, redirect and per-user lifecycle.
+      - name: Nested install_dir lifecycle
+        run: pwsh -ExecutionPolicy Bypass -File .github/ci-nested/Test-NfpmNestedInstallDir.ps1 -SkipGit -WorkDir $env:GITHUB_WORKSPACE
+
+      # 3. Full ICE validation of the nested packages.
+      - name: Full ICE validation of the nested packages
+        shell: pwsh
+        run: |
+          $failed = $false
+          foreach ($m in 'machine-1', 'machine-2', 'user-1', 'user-2') {
+            Write-Host "== $m.msi"
+            & ./dist/wix/wix.exe msi validate "./dist-nested/$m.msi" 2>&1 | Tee-Object "./dist-nested/$m-wix-validate.txt"
+            $code = $LASTEXITCODE
+            Write-Host "exit $code"
+            if ($code -ne 0) {
+              if ($m -like 'user-*') {
+                Write-Host "::warning::$m.msi has ICE findings; per-user ICE38/ICE64 are known (goreleaser/nfpm#1206, fixed by #1207)"
+              } else {
+                $failed = $true
+              }
+            }
+          }
+          if ($failed) { throw 'per-machine nested package failed ICE validation' }
+
+      - name: Preserve logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: msi-nested-logs
+          path: |
+            dist/*.log
+            dist-nested/*.log
+            dist-nested/*.txt
+            dist-nested/*.yaml
+          if-no-files-found: warn
+          retention-days: 7
