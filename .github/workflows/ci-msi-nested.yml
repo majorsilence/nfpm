@@ -60,6 +60,8 @@ jobs:
             }
           }
           if ($failed) { throw 'per-machine nested package failed ICE validation' }
+          # Per-user findings are warnings above; don't let wix's last exit code fail the step.
+          exit 0
 
       - name: Preserve logs
         if: always()
